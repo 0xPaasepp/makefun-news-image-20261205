@@ -1,106 +1,90 @@
-#!/usr/bin/env python3
-"""Drop the sealed front-page image into the grading output folder.
+"""Entry point for the news-image-20261205 rebuild.
 
-The picture itself was rendered at build time and ships next to this file
-as entry.png. This script only proves that file is the real 1024x1024 PNG
-we sealed, then hands over a byte-identical copy. Standard library only.
+Pure standard library. The front page is rendered at build time into
+entry.png next to this file; this program only checks that file and copies
+it byte-for-byte to the output directory the harness asks for.
 """
-
 import hashlib
 import os
 import struct
 import sys
 import zlib
 
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-WANT_WIDTH = 1024
-WANT_HEIGHT = 1024
 
-
-def die(message):
-    """Report a problem on stderr and stop with a non-zero status."""
-    print("error: " + message, file=sys.stderr)
+def fail(message):
+    sys.stderr.write("error: %s\n" % message)
     sys.exit(1)
-
-
-def check_png(blob):
-    """Validate the raw bytes of the source image, or die trying.
-
-    Checks the 8-byte PNG signature, walks every chunk, reads the size out
-    of IHDR, and confirms the closing IEND chunk carries a correct CRC.
-    """
-    if blob[:8] != PNG_MAGIC:
-        die("source is not a PNG file (bad signature)")
-
-    width = None
-    height = None
-    saw_iend = False
-    pos = 8
-    while pos + 8 <= len(blob):
-        (length,) = struct.unpack(">I", blob[pos:pos + 4])
-        chunk_type = blob[pos + 4:pos + 8]
-        chunk_end = pos + 8 + length + 4
-        if chunk_end > len(blob):
-            die("truncated chunk " + chunk_type.decode("latin-1", "replace"))
-        payload = blob[pos + 8:pos + 8 + length]
-        (stored_crc,) = struct.unpack(">I", blob[pos + 8 + length:chunk_end])
-        if chunk_type == b"IHDR":
-            width, height = struct.unpack(">II", payload[:8])
-        if chunk_type == b"IEND":
-            actual_crc = zlib.crc32(chunk_type + payload) & 0xFFFFFFFF
-            if actual_crc != stored_crc:
-                die("IEND chunk CRC mismatch")
-            saw_iend = True
-            break
-        pos = chunk_end
-
-    if width is None or height is None:
-        die("PNG has no IHDR chunk")
-    if width != WANT_WIDTH or height != WANT_HEIGHT:
-        die("unexpected image size %dx%d (want %dx%d)"
-            % (width, height, WANT_WIDTH, WANT_HEIGHT))
-    if not saw_iend:
-        die("PNG is missing its IEND chunk")
 
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     source = os.path.join(here, "entry.png")
-
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-
     try:
         with open(source, "rb") as handle:
-            blob = handle.read()
+            data = handle.read()
     except OSError as exc:
-        die("cannot read source image: " + str(exc))
+        fail("cannot read entry.png: %s" % exc)
 
-    check_png(blob)
+    if len(data) < 8 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        fail("entry.png is not a PNG file")
 
+    # Walk the chunks: IHDR must say 1024x1024, IEND must close the file,
+    # and every chunk's CRC must match its bytes.
+    pos = 8
+    saw_ihdr = False
+    saw_iend = False
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        end = pos + 8 + length + 4
+        if end > len(data):
+            fail("truncated PNG chunk %r" % kind)
+        body = data[pos + 8:pos + 8 + length]
+        want_crc = struct.unpack(">I", data[pos + 8 + length:end])[0]
+        got_crc = zlib.crc32(kind + body) & 0xFFFFFFFF
+        if got_crc != want_crc:
+            fail("bad CRC in PNG chunk %r" % kind)
+        if kind == b"IHDR":
+            if length != 13:
+                fail("bad IHDR length")
+            width, height = struct.unpack(">II", body[:8])
+            if (width, height) != (1024, 1024):
+                fail("entry.png is %dx%d, expected 1024x1024"
+                     % (width, height))
+            saw_ihdr = True
+        if kind == b"IEND":
+            saw_iend = True
+            if end != len(data):
+                fail("trailing data after IEND")
+            break
+        pos = end
+    if not saw_ihdr:
+        fail("entry.png has no IHDR chunk")
+    if not saw_iend:
+        fail("entry.png has no IEND chunk")
+
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "out")
+    if not out_dir:
+        out_dir = "out"
     try:
         os.makedirs(out_dir, exist_ok=True)
+        target = os.path.join(out_dir, "entry.png")
+        with open(target, "wb") as handle:
+            handle.write(data)
+        with open(target, "rb") as handle:
+            copied = handle.read()
     except OSError as exc:
-        die("cannot create output folder: " + str(exc))
+        fail("cannot write output: %s" % exc)
 
-    dest = os.path.join(out_dir, "entry.png")
-    try:
-        with open(dest, "wb") as handle:
-            handle.write(blob)
-    except OSError as exc:
-        die("cannot write output image: " + str(exc))
+    source_hash = hashlib.sha256(data).hexdigest()
+    copied_hash = hashlib.sha256(copied).hexdigest()
+    if copied_hash != source_hash:
+        fail("output hash mismatch: %s != %s" % (copied_hash, source_hash))
 
-    try:
-        with open(dest, "rb") as handle:
-            written = handle.read()
-    except OSError as exc:
-        die("cannot re-read output image: " + str(exc))
-
-    if hashlib.sha256(written).hexdigest() != hashlib.sha256(blob).hexdigest():
-        die("output hash does not match source hash")
-
-    print("wrote %s (%d bytes, sha256 %s)"
-          % (dest, len(blob), hashlib.sha256(blob).hexdigest()[:12]))
+    print("wrote %s (%d bytes, sha256 %s, src %s)"
+          % (target, len(data), source_hash, source_hash[:12]))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
